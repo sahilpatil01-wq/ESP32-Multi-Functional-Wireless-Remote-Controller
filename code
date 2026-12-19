@@ -1,0 +1,935 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+
+// =====================================================
+// OLED
+// =====================================================
+
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(
+  U8G2_R0,
+  U8X8_PIN_NONE
+);
+
+// =====================================================
+// ESP-NOW
+// =====================================================
+
+#define ESPNOW_CHANNEL 6
+
+uint8_t receiverMAC[] = {
+  0x88, 0x57, 0x21, 0xAE, 0x33, 0xBC
+};
+
+// =====================================================
+// JOYSTICKS
+// =====================================================
+
+// J1 = Servo 1, 2, 3
+const int J1_X_PIN = 34;
+const int J1_Y_PIN = 35;
+
+// J3 = Servo 4, 5
+const int J3_X_PIN = 32;
+const int J3_Y_PIN = 33;
+
+// J4 = 4WD
+const int J4_X_PIN = 36;
+const int J4_Y_PIN = 39;
+
+// =====================================================
+// TACTILE SWITCHES
+// =====================================================
+
+// Servo 6
+const int SW1_PIN = 13;   // J1+
+const int SW2_PIN = 25;   // J1-
+
+// Servo 7
+const int SW3_PIN = 14;   // J2- -> 180°  *** IMPORTANT ***
+const int SW4_PIN = 27;   // J2+ ->   0°
+
+// =====================================================
+// ADC
+// =====================================================
+
+const int ADC_CENTER = 2048;
+const int DEADZONE   = 300;
+
+// =====================================================
+// ROBOT COMMAND PACKET
+// =====================================================
+
+struct RobotCommand
+{
+  uint32_t sequence;
+
+  int16_t driveThrottle;
+  int16_t driveSteering;
+
+  int16_t leftMotor;
+  int16_t rightMotor;
+
+  int16_t j1X;
+  int16_t j1Y;
+
+  int16_t j3X;
+  int16_t j3Y;
+
+  uint8_t switches;
+};
+
+RobotCommand command;
+
+// =====================================================
+// TELEMETRY PACKET
+// =====================================================
+
+struct TelemetryPacket
+{
+  uint32_t sequence;
+
+  int16_t servo1;
+  int16_t servo2;
+  int16_t servo3;
+  int16_t servo4;
+  int16_t servo5;
+  int16_t servo6;
+  int16_t servo7;
+
+  int16_t leftMotor;
+  int16_t rightMotor;
+
+  uint8_t link;
+  uint8_t reserved;
+};
+
+// =====================================================
+// VARIABLES
+// =====================================================
+
+uint32_t sequenceNumber = 0;
+
+unsigned long lastSendTime = 0;
+const unsigned long SEND_INTERVAL = 20;
+
+// =====================================================
+// TELEMETRY QUEUE
+// =====================================================
+
+QueueHandle_t telemetryQueue;
+
+TelemetryPacket latestTelemetry;
+
+unsigned long lastTelemetryTime = 0;
+
+// =====================================================
+// OLED
+// =====================================================
+
+uint8_t oledPage = 0;
+
+unsigned long lastOLEDPageChange = 0;
+
+const unsigned long OLED_PAGE_TIME = 1500;
+
+// =====================================================
+// READ AXIS
+// =====================================================
+
+int readAxis(int pin, bool invert = false)
+{
+  int raw = analogRead(pin);
+
+  int value = raw - ADC_CENTER;
+
+  if (invert)
+  {
+    value = -value;
+  }
+
+  if (abs(value) < DEADZONE)
+  {
+    return 0;
+  }
+
+  value = constrain(value, -2048, 2047);
+
+  if (value > 0)
+  {
+    return map(
+      value,
+      DEADZONE,
+      2047,
+      0,
+      255
+    );
+  }
+  else
+  {
+    return map(
+      value,
+      -DEADZONE,
+      -2048,
+      0,
+      -255
+    );
+  }
+}
+
+// =====================================================
+// ESP-NOW RECEIVE CALLBACK
+// =====================================================
+
+void OnDataRecv(
+  const esp_now_recv_info_t *info,
+  const uint8_t *incomingData,
+  int len
+)
+{
+  if (
+    memcmp(
+      info->src_addr,
+      receiverMAC,
+      6
+    ) != 0
+  )
+  {
+    return;
+  }
+
+  if (
+    len != sizeof(TelemetryPacket)
+  )
+  {
+    return;
+  }
+
+  TelemetryPacket packet;
+
+  memcpy(
+    &packet,
+    incomingData,
+    sizeof(packet)
+  );
+
+  if (telemetryQueue != NULL)
+  {
+    xQueueSend(
+      telemetryQueue,
+      &packet,
+      0
+    );
+  }
+}
+
+// =====================================================
+// OLED - DRIVE PAGE
+// =====================================================
+
+void displayDrive()
+{
+  oled.clearBuffer();
+
+  oled.setFont(
+    u8g2_font_6x10_tr
+  );
+
+  oled.drawStr(
+    0,
+    10,
+    "ROBOT DRIVE"
+  );
+
+  char line[32];
+
+  sprintf(
+    line,
+    "LEFT : %4d",
+    latestTelemetry.leftMotor
+  );
+
+  oled.drawStr(
+    0,
+    24,
+    line
+  );
+
+  sprintf(
+    line,
+    "RIGHT: %4d",
+    latestTelemetry.rightMotor
+  );
+
+  oled.drawStr(
+    0,
+    36,
+    line
+  );
+
+  if (latestTelemetry.link)
+  {
+    oled.drawStr(
+      0,
+      50,
+      "ESP-NOW : OK"
+    );
+  }
+  else
+  {
+    oled.drawStr(
+      0,
+      50,
+      "ESP-NOW : LOST"
+    );
+  }
+
+  oled.drawStr(
+    0,
+    62,
+    "J4 = DRIVE"
+  );
+
+  oled.sendBuffer();
+}
+
+// =====================================================
+// OLED - SERVO 1-4
+// =====================================================
+
+void displayServoPage1()
+{
+  oled.clearBuffer();
+
+  oled.setFont(
+    u8g2_font_6x10_tr
+  );
+
+  oled.drawStr(
+    0,
+    10,
+    "ARM POSITION"
+  );
+
+  char line[32];
+
+  sprintf(
+    line,
+    "S1:%3d    S2:%3d",
+    latestTelemetry.servo1,
+    latestTelemetry.servo2
+  );
+
+  oled.drawStr(
+    0,
+    24,
+    line
+  );
+
+  sprintf(
+    line,
+    "S3:%3d    S4:%3d",
+    latestTelemetry.servo3,
+    latestTelemetry.servo4
+  );
+
+  oled.drawStr(
+    0,
+    38,
+    line
+  );
+
+  sprintf(
+    line,
+    "SEQ:%lu",
+    latestTelemetry.sequence
+  );
+
+  oled.drawStr(
+    0,
+    52,
+    line
+  );
+
+  oled.drawStr(
+    0,
+    63,
+    "ARM 1-4"
+  );
+
+  oled.sendBuffer();
+}
+
+// =====================================================
+// OLED - SERVO 5-7
+// =====================================================
+
+void displayServoPage2()
+{
+  oled.clearBuffer();
+
+  oled.setFont(
+    u8g2_font_6x10_tr
+  );
+
+  oled.drawStr(
+    0,
+    10,
+    "ARM POSITION"
+  );
+
+  char line[32];
+
+  sprintf(
+    line,
+    "S5: %3d",
+    latestTelemetry.servo5
+  );
+
+  oled.drawStr(
+    0,
+    25,
+    line
+  );
+
+  sprintf(
+    line,
+    "S6: %3d",
+    latestTelemetry.servo6
+  );
+
+  oled.drawStr(
+    0,
+    38,
+    line
+  );
+
+  sprintf(
+    line,
+    "S7: %3d",
+    latestTelemetry.servo7
+  );
+
+  oled.drawStr(
+    0,
+    51,
+    line
+  );
+
+  oled.drawStr(
+    0,
+    63,
+    "ARM 5-7"
+  );
+
+  oled.sendBuffer();
+}
+
+// =====================================================
+// OLED UPDATE
+// =====================================================
+
+void updateOLED()
+{
+  if (
+    millis() -
+    lastOLEDPageChange >=
+    OLED_PAGE_TIME
+  )
+  {
+    lastOLEDPageChange =
+      millis();
+
+    oledPage++;
+
+    if (
+      oledPage > 2
+    )
+    {
+      oledPage = 0;
+    }
+  }
+
+  if (oledPage == 0)
+  {
+    displayDrive();
+  }
+  else if (oledPage == 1)
+  {
+    displayServoPage1();
+  }
+  else
+  {
+    displayServoPage2();
+  }
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+  Serial.begin(115200);
+
+  delay(1000);
+
+  Serial.println();
+  Serial.println(
+    "======================================"
+  );
+  Serial.println(
+    "      ROBOTICS MASTER TRANSMITTER"
+  );
+  Serial.println(
+    "======================================"
+  );
+
+  analogReadResolution(12);
+
+  // ===================================================
+  // SWITCHES
+  // ===================================================
+
+  pinMode(SW1_PIN, INPUT_PULLUP);
+  pinMode(SW2_PIN, INPUT_PULLUP);
+
+  // J2- = GPIO14
+  pinMode(SW3_PIN, INPUT_PULLUP);
+
+  pinMode(SW4_PIN, INPUT_PULLUP);
+
+  // ===================================================
+  // OLED
+  // ===================================================
+
+  Wire.begin(21, 22);
+
+  oled.begin();
+
+  oled.setI2CAddress(
+    0x3C << 1
+  );
+
+  oled.clearBuffer();
+
+  oled.setFont(
+    u8g2_font_6x10_tr
+  );
+
+  oled.drawStr(
+    0,
+    20,
+    "ROBOTICSSP"
+  );
+
+  oled.drawStr(
+    0,
+    35,
+    "MASTER REMOTE"
+  );
+
+  oled.drawStr(
+    0,
+    50,
+    "Starting..."
+  );
+
+  oled.sendBuffer();
+
+  // ===================================================
+  // WI-FI
+  // ===================================================
+
+  WiFi.mode(WIFI_STA);
+
+  delay(300);
+
+  WiFi.setSleep(false);
+
+  esp_wifi_set_channel(
+    ESPNOW_CHANNEL,
+    WIFI_SECOND_CHAN_NONE
+  );
+
+  Serial.print(
+    "Transmitter MAC : "
+  );
+
+  Serial.println(
+    WiFi.macAddress()
+  );
+
+  Serial.println(
+    "Receiver MAC    : 88:57:21:AE:33:BC"
+  );
+
+  Serial.print(
+    "Channel         : "
+  );
+
+  Serial.println(
+    ESPNOW_CHANNEL
+  );
+
+  // ===================================================
+  // ESP-NOW
+  // ===================================================
+
+  if (
+    esp_now_init() != ESP_OK
+  )
+  {
+    Serial.println(
+      "ESP-NOW INIT FAILED!"
+    );
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  // ===================================================
+  // ADD RECEIVER
+  // ===================================================
+
+  esp_now_peer_info_t peerInfo = {};
+
+  memcpy(
+    peerInfo.peer_addr,
+    receiverMAC,
+    6
+  );
+
+  peerInfo.channel =
+    ESPNOW_CHANNEL;
+
+  peerInfo.encrypt =
+    false;
+
+  peerInfo.ifidx =
+    WIFI_IF_STA;
+
+  if (
+    esp_now_add_peer(
+      &peerInfo
+    ) != ESP_OK
+  )
+  {
+    Serial.println(
+      "FAILED TO ADD RECEIVER!"
+    );
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  // ===================================================
+  // TELEMETRY QUEUE
+  // ===================================================
+
+  telemetryQueue =
+    xQueueCreate(
+      5,
+      sizeof(TelemetryPacket)
+    );
+
+  if (
+    telemetryQueue == NULL
+  )
+  {
+    Serial.println(
+      "TELEMETRY QUEUE FAILED!"
+    );
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  esp_now_register_recv_cb(
+    OnDataRecv
+  );
+
+  // Initial telemetry
+  latestTelemetry.sequence = 0;
+
+  latestTelemetry.servo1 = 90;
+  latestTelemetry.servo2 = 90;
+  latestTelemetry.servo3 = 90;
+  latestTelemetry.servo4 = 90;
+  latestTelemetry.servo5 = 90;
+  latestTelemetry.servo6 = 90;
+  latestTelemetry.servo7 = 90;
+
+  latestTelemetry.leftMotor = 0;
+  latestTelemetry.rightMotor = 0;
+  latestTelemetry.link = 0;
+  latestTelemetry.reserved = 0;
+
+  lastTelemetryTime = millis();
+  lastOLEDPageChange = millis();
+
+  Serial.println(
+    "ESP-NOW ready."
+  );
+
+  Serial.println(
+    "4WD + 7 SERVO ARM ACTIVE."
+  );
+
+  Serial.println(
+    "J2- GPIO14 -> Servo 7 -> 180 deg"
+  );
+
+  Serial.println(
+    "J2+ GPIO27 -> Servo 7 -> 0 deg"
+  );
+
+  Serial.println(
+    "======================================"
+  );
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+  // ===================================================
+  // ARM JOYSTICKS
+  // ===================================================
+
+  command.j1X =
+    readAxis(J1_X_PIN);
+
+  command.j1Y =
+    readAxis(J1_Y_PIN);
+
+  command.j3X =
+    readAxis(J3_X_PIN);
+
+  command.j3Y =
+    readAxis(J3_Y_PIN);
+
+  // ===================================================
+  // 4WD JOYSTICK
+  // ===================================================
+  //
+  // IMPORTANT CHANGE:
+  //
+  // No inversion is used on J4 Y.
+  //
+  // This reverses the previous forward/backward
+  // behavior while leaving steering untouched.
+  //
+
+  command.driveThrottle =
+    readAxis(J4_Y_PIN);
+
+  command.driveSteering =
+    readAxis(J4_X_PIN);
+
+  // ===================================================
+  // 4WD MIXING
+  // ===================================================
+  //
+  // TURNING IS UNCHANGED.
+  //
+  // J4 LEFT  -> ROBOT RIGHT
+  // J4 RIGHT -> ROBOT LEFT
+  //
+
+  command.leftMotor =
+    command.driveThrottle +
+    command.driveSteering;
+
+  command.rightMotor =
+    command.driveThrottle -
+    command.driveSteering;
+
+  command.leftMotor =
+    constrain(
+      command.leftMotor,
+      -255,
+      255
+    );
+
+  command.rightMotor =
+    constrain(
+      command.rightMotor,
+      -255,
+      255
+    );
+
+  // ===================================================
+  // SWITCHES
+  // ===================================================
+
+  command.switches = 0;
+
+  // Servo 6 +
+  if (
+    digitalRead(SW1_PIN) == LOW
+  )
+  {
+    command.switches |= (1 << 0);
+  }
+
+  // Servo 6 -
+  if (
+    digitalRead(SW2_PIN) == LOW
+  )
+  {
+    command.switches |= (1 << 1);
+  }
+
+  // ===================================================
+  // J2- = GPIO14 = SERVO 7 -> 180°
+  // ===================================================
+
+  if (
+    digitalRead(SW3_PIN) == LOW
+  )
+  {
+    command.switches |= (1 << 2);
+  }
+
+  // J2+ = GPIO27 = SERVO 7 -> 0°
+  if (
+    digitalRead(SW4_PIN) == LOW
+  )
+  {
+    command.switches |= (1 << 3);
+  }
+
+  // ===================================================
+  // SEND
+  // ===================================================
+
+  if (
+    millis() -
+    lastSendTime >=
+    SEND_INTERVAL
+  )
+  {
+    lastSendTime =
+      millis();
+
+    command.sequence =
+      sequenceNumber++;
+
+    esp_err_t result =
+      esp_now_send(
+        receiverMAC,
+        (uint8_t *)&command,
+        sizeof(command)
+      );
+
+    // =================================================
+    // SERIAL DEBUG
+    // =================================================
+
+    static unsigned long lastDebug = 0;
+
+    if (
+      millis() -
+      lastDebug >=
+      500
+    )
+    {
+      lastDebug =
+        millis();
+
+      Serial.print("SEQ=");
+      Serial.print(command.sequence);
+
+      Serial.print(" J4T=");
+      Serial.print(command.driveThrottle);
+
+      Serial.print(" J4S=");
+      Serial.print(command.driveSteering);
+
+      Serial.print(" L=");
+      Serial.print(command.leftMotor);
+
+      Serial.print(" R=");
+      Serial.print(command.rightMotor);
+
+      Serial.print(" J1X=");
+      Serial.print(command.j1X);
+
+      Serial.print(" J1Y=");
+      Serial.print(command.j1Y);
+
+      Serial.print(" J3X=");
+      Serial.print(command.j3X);
+
+      Serial.print(" J3Y=");
+      Serial.print(command.j3Y);
+
+      Serial.print(" SW=");
+      Serial.print(
+        command.switches,
+        BIN
+      );
+
+      Serial.print(" SEND=");
+
+      Serial.println(
+        result == ESP_OK
+        ? "OK"
+        : "ERROR"
+      );
+    }
+  }
+
+  // ===================================================
+  // RECEIVE TELEMETRY
+  // ===================================================
+
+  TelemetryPacket received;
+
+  while (
+    xQueueReceive(
+      telemetryQueue,
+      &received,
+      0
+    ) == pdTRUE
+  )
+  {
+    latestTelemetry =
+      received;
+
+    lastTelemetryTime =
+      millis();
+  }
+
+  // ===================================================
+  // TELEMETRY TIMEOUT
+  // ===================================================
+
+  if (
+    millis() -
+    lastTelemetryTime >
+    1000
+  )
+  {
+    latestTelemetry.link = 0;
+  }
+
+  // ===================================================
+  // OLED
+  // ===================================================
+
+  updateOLED();
+
+  delay(1);
+}
