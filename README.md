@@ -10,6 +10,7 @@ The controller is designed to support Wi-Fi and Bluetooth-based wireless communi
 
 Unlike conventional RC transmitters, this controller offers a customizable hardware and software platform that can be modified according to the requirements of different robotics projects.
 
+(While programing use your receiver ESP MAC address in place of my ESP MAC address, in ESP NOW section in program)
 ## Key Features
 
 - **ESP32-Based Architecture:** Powerful microcontroller with built-in Wi-Fi and Bluetooth connectivity.
